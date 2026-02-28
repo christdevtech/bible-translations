@@ -1,7 +1,10 @@
+import concurrent.futures
 import json
 import os
+import random
 import re
 import sys
+import time
 
 import meaningless.utilities.common as common
 from meaningless import JSONDownloader
@@ -31,13 +34,31 @@ TOTAL = 0
 
 # download all the books
 def download(book_name, folder, v):
-    all_clear = True
+    max_retries = 3
+    retry_delay = 5  # seconds
+    timeout_seconds = 60 # wait up to 1 minute per book
+    
     downloader = JSONDownloader(translation=v, show_passage_numbers=False, strip_excess_whitespace=True)
 
-    if not downloader.download_book(book_name, folder + "/" + book_name + ".json") == 1:
-        all_clear = False
-
-    return all_clear
+    for attempt in range(1, max_retries + 1):
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(downloader.download_book, book_name, folder + "/" + book_name + ".json")
+                result = future.result(timeout=timeout_seconds)
+                
+            if result == 1:
+                return True
+            else:
+                print(f"\n[!] Error: Result {result} for {book_name} ({v}) on attempt {attempt}/{max_retries}")
+        except concurrent.futures.TimeoutError:
+            print(f"\n[!] Timeout: {book_name} ({v}) took longer than {timeout_seconds}s on attempt {attempt}/{max_retries}")
+        except Exception as e:
+            print(f"\n[!] Exception during download of {book_name}: {str(e)}")
+        
+        if attempt < max_retries:
+            time.sleep(retry_delay)
+            
+    return False
 
 
 # combine all the books into one json file
@@ -50,7 +71,7 @@ def combine(folder, n):
             fp = os.path.join(folder, file_name)
 
             try:
-                with open(fp, 'r') as f:
+                with open(fp, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     # Exclude the "Info" section if present
                     if "Info" in data:
@@ -70,7 +91,7 @@ def combine(folder, n):
     # Write the combined data to the output file in order
     ordered_data = {book: combined_data[book] for book in books if book in combined_data}
 
-    with open(n, 'w') as out_file:
+    with open(n, 'w', encoding='utf-8') as out_file:
         json.dump(ordered_data, out_file, indent=4)
 
 
@@ -92,35 +113,81 @@ def generate_bible(bible_translation, show_progress=True):
     if not os.path.exists(path):
         os.makedirs(path)
 
-    files = os.listdir(path)
-    total_files = len(files)
-    # delete all files in folder
-    for i, file in enumerate(files):
-        file_path = os.path.join(path, file)
-        os.remove(file_path)
-    if show_progress:
-        print("\rDeleted " + str(total_files) + " files.")
-    # download all files
-    flag = ""
+    # Determine which books are already downloaded
+    existing_files = [f for f in os.listdir(path) if f.endswith(".json")]
+    existing_books = [f[:-5] for f in existing_files] # Remove .json extension
+
+    # Find the "frontier" index - the highest index book that exists
+    frontier_index = -1
     for i, book in enumerate(books):
-        global COUNT, TOTAL
+        if book in existing_books:
+            frontier_index = i
+    
+    # We will resume starting from frontier_index (re-downloading it to be sure it's complete)
+    # If no books exist, frontier_index remains -1 and we start from 0
+    start_index = max(0, frontier_index)
+
+    # Update global COUNT for progress bar accuracy
+    global COUNT, TOTAL
+    COUNT += start_index
+
+    if show_progress and start_index > 0:
+        print(f"\r[+] Resuming from book {start_index + 1}: {books[start_index]}")
+
+    failed_books = []
+    
+    # Initial download loop
+    for i in range(start_index, len(books)):
+        book = books[i]
         COUNT += 1
         if not show_progress:
             print(f"\r[+] Downloading {bible_translation[:8]:<8} ({generate_progress_bar(COUNT, TOTAL, 40)})"
                   f" ({round((COUNT / TOTAL) * 100)}%)", end="")
-        if not download(books[i], path, bible_translation):
-            flag = book
-            break
+        
+        if not download(book, path, bible_translation):
+            failed_books.append(book)
+        else:
+            # Sleep to avoid rate limiting - using a longer, randomized delay
+            time.sleep(4 + random.uniform(-1, 1))
+            
         if show_progress:
             print(
                 f"\r[+] Downloading book: {book[:15]:<15} ({generate_progress_bar(i + 1, len(books), 30)})", end="")
 
-    if flag != "":
+    # Active Verification Loop - check if ALL 66 books are present
+    while True:
+        missing_books = []
+        for book in books:
+            book_file = os.path.join(path, f"{book}.json")
+            # If file doesn't exist or is suspiciously small (< 10 bytes), it's missing/broken
+            if not os.path.exists(book_file) or os.path.getsize(book_file) < 10:
+                missing_books.append(book)
+        
+        if not missing_books:
+            if show_progress:
+                print("\n[+] All 66 books verified and present.")
+            break
+            
         if show_progress:
-            print("\r[+] ERROR: " + flag + " failed to download.")
-    else:
-        if show_progress:
-            print("\r[+] Download complete.")
+            print(f"\n[!] Missing or incomplete books detected: {', '.join(missing_books)}")
+            print(f"[+] Attempting to download {len(missing_books)} missing books...")
+        
+        for book in missing_books:
+            if show_progress:
+                print(f"\r[+] Retrying {book[:15]:<15}...", end="")
+            if download(book, path, bible_translation):
+                if show_progress:
+                    print(f" Success!")
+                time.sleep(2) # Delay between retries
+            else:
+                if show_progress:
+                    print(f" Failed.")
+                time.sleep(5) # Longer delay on failure
+        
+        # After one pass of retries, if we still have failures, we might be stuck in a rate limit
+        # but the while loop will keep trying until they are all there as per user request.
+        # Adding a small sleep to prevent tight-looping if everything fails
+        time.sleep(5)
 
     # combine all books
     combine(path, root + bible_translation + "_bible.json")
@@ -129,8 +196,8 @@ def generate_bible(bible_translation, show_progress=True):
     # generate sql
     out_name = root + bible_translation + "_bible.sql"
     in_name = root + bible_translation + "_bible.json"
-    with open(out_name, 'w') as output_file:
-        with open(in_name, 'r') as input_file:
+    with open(out_name, 'w', encoding='utf-8') as output_file:
+        with open(in_name, 'r', encoding='utf-8') as input_file:
             output_file.write(
                 "create table " + bible_translation.lower() + "(book_id int not null, book varchar(255) not null, "
                                                               "chapter "
